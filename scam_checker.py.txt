@@ -1,0 +1,292 @@
+# scam_checker.py — Анализатор переписки (v2.0)
+# Запуск: python -m streamlit run scam_checker.py
+import streamlit as st
+import re
+from dataclasses import dataclass
+from typing import List, Dict, Tuple
+
+# ============================================================
+#  МОДЕЛЬ ДАННЫХ
+# ============================================================
+@dataclass
+class Message:
+    sender: str
+    text: str
+    index: int
+
+@dataclass
+class Finding:
+    category: str
+    severity: str  # 'high', 'medium', 'low'
+    message_index: int
+    quote: str
+    explanation: str
+    advice: str
+
+# ============================================================
+#  СЛОВАРИ МАРКЕРОВ (РАСШИРЕННЫЕ)
+# ============================================================
+URGENCY_PATTERNS = [
+    r'\bсрочно\b', r'\bнемедленно\b', r'\bпрямо сейчас\b',
+    r'\bв течение \d+ (минут|часов|дней)\b', r'\bне откладывай',
+    r'\bбыстрее\b', r'\bкак можно скорее\b', r'\bсейчас же\b',
+    r'\bвремени нет\b', r'\bпоследний шанс\b', r'\bиначе\b',
+    r'\bне вешайте трубку\b', r'\bникому не говорите\b',  # из реальных схем
+]
+
+SECRECY_PATTERNS = [
+    r'\bникому не говори\b', r'\bникому не рассказывай\b',
+    r'\bтолько между нами\b', r'\bне сообщай\b',
+    r'\bэто секрет\b', r'\bне звони\b', r'\bне пиши\b',
+    r'\bудали это сообщение\b', r'\bсотри\b',
+    r'\bсекретная операция\b', r'\bлюбая утечка\b',  # из схем с "ФСБ"
+]
+
+MONEY_PATTERNS = [
+    r'\bперевед(и|ите)\b', r'\bперевод\b', r'\bреквизит',
+    r'\bоплат(и|ите)\b', r'\bскинь\b', r'\bденьги\b',
+    r'\bкарт[аеу]\b', r'\bсчёт\b', r'\bсчет\b',
+    r'\bкомисси[яю]\b', r'\bналог\b', r'\bштраф\b',
+    r'\bзалог\b', r'\bпредоплат', r'\bбезопасный счёт\b',  # "безопасный счёт"
+]
+
+DATA_PATTERNS = [
+    r'\bкод из (смс|sms)\b', r'\bкод подтверждения\b',
+    r'\bпароль\b', r'\bпин-?код\b', r'\bcvc\b', r'\bcvv\b',
+    r'\bномер карты\b', r'\bсрок действия\b',
+    r'\bпаспорт\b', r'\bснилс\b', r'\bинн\b',
+    r'\bлогин\b', r'\bданные карты\b',
+    r'\bпродиктуйте код\b',  # классика
+]
+
+THREAT_PATTERNS = [
+    r'\bзаблокир', r'\bарест', r'\bуголовн',
+    r'\bсуд\b', r'\bпристав', r'\bполици',
+    r'\bвзлом', r'\bвирус', r'\bваш (счёт|счет|аккаунт)',
+    r'\bродственник', r'\bпопал в беду', r'\bдтп\b',
+    r'\bподозрительная операция\b', r'\bзаявка на кредит\b',  # банковские схемы
+]
+
+PERSONAL_PATTERNS = [
+    r'\bя тебя люблю\b', r'\bты мне нравишься\b',
+    r'\bдавай встретимся\b', r'\bскучаю\b',
+    r'\bты особенный\b', r'\bты особенная\b',
+    r'\bдоверься мне\b', r'\bя хочу тебе помочь\b',
+]
+
+# Паттерны для поиска ссылок
+URL_PATTERN = r'(https?://[^\s]+|www\.[^\s]+)'
+
+# ============================================================
+#  АНАЛИЗ
+# ============================================================
+def normalize(text: str) -> str:
+    return text.lower().replace('ё', 'е')
+
+def find_patterns(text: str, patterns: List[str]) -> List[str]:
+    found = []
+    norm = normalize(text)
+    for p in patterns:
+        for m in re.finditer(p, norm):
+            found.append(m.group(0))
+    return found
+
+def extract_urls(text: str) -> List[str]:
+    return re.findall(URL_PATTERN, text)
+
+def check_suspicious_urls(text: str) -> List[Finding]:
+    """Ищет ссылки и помечает подозрительные (эвристика)."""
+    findings = []
+    urls = extract_urls(text)
+    for url in urls:
+        # Проверка на фишинговые признаки в самом URL
+        suspicious = False
+        reason = ""
+        
+        # 1. IP-адрес вместо домена
+        if re.search(r'https?://\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}', url):
+            suspicious = True
+            reason = "Ссылка ведет на IP-адрес, а не на нормальный домен."
+        # 2. Подозрительные слова в домене (имитация брендов)
+        elif any(brand in url.lower() for brand in ['sber', 'tink', 'vtb', 'gazprom', 'gosuslugi', 'nalog']):
+            if not any(real in url.lower() for real in ['.sber.ru', '.tinkoff.ru', '.vtb.ru', '.gosuslugi.ru']):
+                suspicious = True
+                reason = "Домен похож на официальный, но не является им (фишинг)."
+        # 3. Слишком длинный или странный URL
+        elif len(url) > 80:
+            suspicious = True
+            reason = "Слишком длинная ссылка, часто используется для маскировки."
+        # 4. Много дефисов или цифр
+        elif url.count('-') > 3 or len(re.findall(r'\d', url)) > 8:
+            suspicious = True
+            reason = "В ссылке много дефисов или цифр — признак автоматической генерации."
+        
+        if suspicious:
+            findings.append(Finding(
+                category='Подозрительная ссылка',
+                severity='high',
+                message_index=-1,  # -1 = не привязано к конкретному сообщению (или можно привязать)
+                quote=url,
+                explanation=reason,
+                advice='Не переходите по этой ссылке. Проверьте адрес вручную в браузере.'
+            ))
+    return findings
+
+def analyze_conversation(messages: List[Message]) -> List[Finding]:
+    findings = []
+
+    for msg in messages:
+        if msg.sender != 'them':
+            continue
+
+        # Стандартные маркеры
+        for phrase in find_patterns(msg.text, URGENCY_PATTERNS):
+            findings.append(Finding('Срочность / давление', 'medium', msg.index, phrase,
+                'Мошенники создают искусственную срочность, чтобы вы не успели подумать.',
+                'Остановитесь. Настоящие организации не требуют решать всё за минуты.'))
+        
+        for phrase in find_patterns(msg.text, SECRECY_PATTERNS):
+            findings.append(Finding('Подавление проверки', 'high', msg.index, phrase,
+                'Просьба «никому не говорить» — сильный признак манипуляции.',
+                'Расскажите близким. Проверьте информацию независимо.'))
+        
+        for phrase in find_patterns(msg.text, MONEY_PATTERNS):
+            findings.append(Finding('Просьба о деньгах', 'high', msg.index, phrase,
+                'Перевод денег или реквизиты — типичный шаг финансовых мошенничеств.',
+                'Никогда не переводите деньги по просьбе из переписки.'))
+        
+        for phrase in find_patterns(msg.text, DATA_PATTERNS):
+            findings.append(Finding('Запрос секретных данных', 'high', msg.index, phrase,
+                'Коды из SMS, пароли, данные карты — это то, что настоящие службы никогда не просят.',
+                'Не сообщайте коды и пароли никому.'))
+        
+        for phrase in find_patterns(msg.text, THREAT_PATTERNS):
+            findings.append(Finding('Запугивание', 'medium', msg.index, phrase,
+                'Угрозы используют страх, чтобы отключить критическое мышление.',
+                'Не паникуйте. Позвоните в организацию по номеру с их сайта.'))
+        
+        for phrase in find_patterns(msg.text, PERSONAL_PATTERNS):
+            findings.append(Finding('Эмоциональная привязка', 'low', msg.index, phrase,
+                'Быстрое сближение может быть частью романтического мошенничества.',
+                'Если после сближения просят деньги — это красный флаг.'))
+
+    # Анализ ссылок во всех сообщениях
+    all_text = " ".join([m.text for m in messages if m.sender == 'them'])
+    findings.extend(check_suspicious_urls(all_text))
+
+    # Структурная эскалация
+    if len(messages) >= 4:
+        first_half = messages[:len(messages)//2]
+        second_half = messages[len(messages)//2:]
+        if any(find_patterns(m.text, PERSONAL_PATTERNS) for m in first_half if m.sender == 'them') and \
+           any(find_patterns(m.text, MONEY_PATTERNS + DATA_PATTERNS) for m in second_half if m.sender == 'them'):
+            findings.append(Finding('Структурная эскалация', 'high', second_half[-1].index,
+                '...эмоциональное сближение → просьба о деньгах',
+                'Классическая схема романтического мошенничества.',
+                'Прервите общение. Не отправляйте деньги.'))
+
+    # Комбинированный маркер (срочность + деньги/данные)
+    for msg in messages:
+        if msg.sender != 'them':
+            continue
+        if find_patterns(msg.text, URGENCY_PATTERNS) and \
+           (find_patterns(msg.text, MONEY_PATTERNS) or find_patterns(msg.text, DATA_PATTERNS)):
+            findings.append(Finding('Комбинированный маркер', 'high', msg.index, msg.text[:100],
+                'Срочность + просьба о деньгах/данных в одном сообщении — сильнейший сигнал.',
+                'Считайте это красным флагом. Не выполняйте просьбу.'))
+
+    return findings
+
+def compute_risk(findings: List[Finding]) -> Tuple[str, int]:
+    if not findings: return ('Низкий', 0)
+    score = sum(3 if f.severity == 'high' else 2 if f.severity == 'medium' else 1 for f in findings)
+    if score >= 8: return ('Высокий', score)
+    if score >= 4: return ('Средний', score)
+    return ('Низкий', score)
+
+# ============================================================
+#  ИНТЕРФЕЙС STREAMLIT (С ДИЗАЙНОМ)
+# ============================================================
+st.set_page_config(page_title="Анти-Скам Анализатор", page_icon="🛡️", layout="wide")
+
+# Кастомный CSS для красоты
+st.markdown("""
+<style>
+    .stApp { background-color: #0e1117; }
+    .main-title { font-size: 3rem; color: #ffffff; text-align: center; }
+    .high-risk { background-color: #2e0b0b; padding: 20px; border-radius: 10px; border: 2px solid #ff4b4b; }
+    .medium-risk { background-color: #2e220b; padding: 20px; border-radius: 10px; border: 2px solid #ffaa00; }
+    .low-risk { background-color: #0b2e0b; padding: 20px; border-radius: 10px; border: 2px solid #00cc44; }
+    .finding-card { background-color: #1e1e1e; padding: 15px; border-radius: 8px; margin-bottom: 10px; }
+</style>
+""", unsafe_allow_html=True)
+
+st.markdown('<div class="main-title">🛡️ Анти-Скам Анализатор</div>', unsafe_allow_html=True)
+st.caption("Введите сообщения по очереди. Всё обрабатывается локально, ваши данные никуда не отправляются.")
+
+if 'messages' not in st.session_state:
+    st.session_state.messages = []
+
+# Форма ввода
+with st.form("add_message", clear_on_submit=True):
+    col1, col2 = st.columns([1, 3])
+    with col1:
+        sender = st.radio("Кто написал?", ["Собеседник", "Я"], horizontal=False)
+    with col2:
+        text = st.text_area("Текст сообщения", height=100, placeholder="Вставьте текст...")
+    submitted = st.form_submit_button("➕ Добавить сообщение", use_container_width=True)
+
+    if submitted and text.strip():
+        s = 'them' if sender == 'Собеседник' else 'me'
+        st.session_state.messages.append(Message(sender=s, text=text.strip(), index=len(st.session_state.messages)))
+
+# Отображение и анализ
+if st.session_state.messages:
+    st.divider()
+    with st.expander(f"📜 Показать переписку ({len(st.session_state.messages)} сообщений)", expanded=False):
+        for msg in st.session_state.messages:
+            color = "🔵 Вы:" if msg.sender == 'me' else "🔴 Собеседник:"
+            st.markdown(f"**{color}** {msg.text}")
+
+    col_a, col_b = st.columns([1, 1])
+    with col_a:
+        if st.button("🗑️ Очистить всё", use_container_width=True):
+            st.session_state.messages = []
+            st.rerun()
+    with col_b:
+        analyze = st.button("🔍 Анализировать", type="primary", use_container_width=True)
+
+    if analyze:
+        findings = analyze_conversation(st.session_state.messages)
+        risk_level, score = compute_risk(findings)
+
+        st.divider()
+        
+        # Блок с результатом (цветной)
+        if risk_level == 'Высокий':
+            st.markdown(f'<div class="high-risk"><h2>🚨 Уровень риска: ВЫСОКИЙ (баллов: {score})</h2><p>Обнаружены серьёзные признаки мошенничества. Будьте предельно осторожны!</p></div>', unsafe_allow_html=True)
+        elif risk_level == 'Средний':
+            st.markdown(f'<div class="medium-risk"><h2>⚠️ Уровень риска: СРЕДНИЙ (баллов: {score})</h2><p>Есть подозрительные элементы. Рекомендуем перепроверить информацию.</p></div>', unsafe_allow_html=True)
+        else:
+            st.markdown(f'<div class="low-risk"><h2>✅ Уровень риска: НИЗКИЙ (баллов: {score})</h2><p>Явных маркеров не найдено. Но всегда проверяйте информацию.</p></div>', unsafe_allow_html=True)
+
+        if findings:
+            st.markdown("### 🔍 Детали")
+            by_category: Dict[str, List[Finding]] = {}
+            for f in findings:
+                by_category.setdefault(f.category, []).append(f)
+            
+            for category, items in by_category.items():
+                with st.expander(f"📌 {category} ({len(items)})", expanded=True):
+                    for f in items:
+                        icon = "🔴" if f.severity == 'high' else "🟠" if f.severity == 'medium' else "🟡"
+                        st.markdown(f"**{icon} «{f.quote}»**")
+                        st.info(f"**Почему:** {f.explanation}")
+                        st.success(f"**Что делать:** {f.advice}")
+                        st.divider()
+        else:
+            st.info("Явных маркеров не найдено. Но это не гарантия безопасности.")
+        
+        st.caption("⚠️ Это учебный инструмент. Он не заменяет консультацию специалиста и не даёт 100% гарантии.")
+else:
+    st.info("Начните добавлять сообщения через форму выше.")
